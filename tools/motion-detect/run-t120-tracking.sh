@@ -44,7 +44,7 @@ while :; do
     RAPTOR_DETECTION_OSD=1 RAPTOR_LOG_FRAMING=1 RAPTOR_ACTUATE_FRAMING=1 \
     RAPTOR_CENTER_TRACKS=0 \
     RAPTOR_MOTOR_CALIBRATION="$base/calibration.json" \
-        "$base/motion-detect" "$runtime/candidate.bin" 3600 \
+        "$base/motion-detect" "${RAPTOR_MODEL_PATH:-$runtime/candidate.bin}" 3600 \
         3>"$pipe" >/dev/null 2>"$base/worker.stderr" &
     worker=$!
     status=0

@@ -33,6 +33,7 @@ extern "C" {
 
 namespace {
 
+using nanodet::BoxEncoding;
 using nanodet::Crop;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
@@ -399,21 +400,26 @@ void produce(Mailbox& exchange, const cpu_set_t& cpu_mask, int seconds, const ch
     exchange.available.notify_one();
 }
 
-void pack_input(uint8_t* input, const uint8_t* bgr)
+void pack_input(uint8_t* input, const uint8_t* bgr, BoxEncoding encoding)
 {
+    const bool rgb = encoding == BoxEncoding::yolov6n;
     for (size_t pixel = 0; pixel < image_bytes / 3; ++pixel) {
-        std::memcpy(input + 4 * pixel, bgr + 3 * pixel, 3);
-        input[4 * pixel + 3] = 0;
+        const auto* color = bgr + 3 * pixel;
+        auto* packed = input + 4 * pixel;
+        packed[0] = color[rgb ? 2 : 0];
+        packed[1] = color[1];
+        packed[2] = color[rgb ? 0 : 2];
+        packed[3] = 0;
     }
 }
 
-std::optional<Sample> next_sample(Mailbox& exchange, uint8_t* input)
+std::optional<Sample> next_sample(Mailbox& exchange, uint8_t* input, BoxEncoding encoding)
 {
     std::unique_lock<std::mutex> lock(exchange.mutex);
     exchange.available.wait(lock, [&] { return exchange.pending || exchange.finished; });
     if (!exchange.pending)
         return std::nullopt;
-    pack_input(input, exchange.bytes.data());
+    pack_input(input, exchange.bytes.data(), encoding);
     const auto sample = exchange.pending;
     exchange.pending.reset();
     return sample;
@@ -421,15 +427,17 @@ std::optional<Sample> next_sample(Mailbox& exchange, uint8_t* input)
 
 struct Head { int stride, boxes, scores; };
 
-std::vector<Head> heads(const std::vector<std::string>& names)
+std::vector<Head> heads(const std::vector<std::string>& names, BoxEncoding encoding)
 {
     std::vector<Head> result;
     for (int stride : nanodet::strides) {
+        if (encoding == BoxEncoding::yolov6n && stride == 64)
+            break;
         const auto suffix = std::to_string(stride) + "_output_last_layer";
         const auto boxes = std::find(names.begin(), names.end(), "boxes" + suffix);
         const auto scores = std::find(names.begin(), names.end(), "scores" + suffix);
         if (boxes == names.end() || scores == names.end())
-            throw std::runtime_error("unexpected NanoDet output names");
+            throw std::runtime_error("unexpected detector output names");
         result.push_back({stride, static_cast<int>(boxes - names.begin()),
                           static_cast<int>(scores - names.begin())});
     }
@@ -441,11 +449,11 @@ struct InferenceTiming {
 };
 
 InferenceTiming infer(venus::BaseNet& network, const std::vector<Head>& model_heads, Crop crop,
-                      std::vector<nanodet::Detection>& candidates)
+                      std::vector<nanodet::Detection>& candidates, BoxEncoding encoding)
 {
     const auto start = microseconds();
     if (network.run() != 0)
-        throw std::runtime_error("NanoDet inference failed");
+        throw std::runtime_error("detector inference failed");
     const auto finish = microseconds();
     const float min_logit = std::log(0.25f / 0.75f);
     for (const auto& head : model_heads) {
@@ -454,12 +462,12 @@ InferenceTiming infer(venus::BaseNet& network, const std::vector<Head>& model_he
         const int side = nanodet::input_size / head.stride;
         if (!boxes || !scores || boxes->data_type() != venus::DataType::FP32 ||
             scores->data_type() != venus::DataType::FP32 ||
-            boxes->shape() != std::vector<int>{1, side, side, 32} ||
+            boxes->shape() != std::vector<int>{1, side, side, nanodet::regression_channels(encoding)} ||
             scores->shape() != std::vector<int>{1, side, side, 13} ||
             !boxes->data<float>() || !scores->data<float>())
-            throw std::runtime_error("unexpected NanoDet output tensor");
+            throw std::runtime_error("unexpected detector output tensor");
         nanodet::decode_head(boxes->data<float>(), scores->data<float>(), head.stride,
-                             crop, min_logit, candidates);
+                             crop, min_logit, candidates, encoding);
     }
     return {start, finish};
 }
@@ -532,6 +540,7 @@ bool consider_motor_move(cJSON* row, const framing::Decision& decision,
 }
 
 void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vector<Head>& model_heads,
+                       BoxEncoding encoding,
                        FILE* events, int seconds, std::chrono::milliseconds period, bool overlay,
                        framing::Tracker* tracker,
                        const std::optional<framing::MotorCalibration>& calibration, bool actuate)
@@ -551,6 +560,7 @@ void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vecto
     auto ready = object();
     cJSON_AddStringToObject(ready.get(), "type", "ready");
     cJSON_AddStringToObject(ready.get(), "mode", "fs1-two-tiles");
+    cJSON_AddStringToObject(ready.get(), "model", encoding == BoxEncoding::yolov6n ? "yolov6n" : "nanodet");
     cJSON_AddNumberToObject(ready.get(), "capture_stream", channel);
     cJSON_AddNumberToObject(ready.get(), "width", width);
     cJSON_AddNumberToObject(ready.get(), "height", height);
@@ -624,9 +634,9 @@ void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vecto
             if (rvd_crop_nv12_to_bgr(frame.data(), frame.size(), width, height,
                                      tile.x, tile.y, tile.edge, bgr.data()) != 0)
                 throw std::runtime_error("could not convert the FS1 tile");
-            pack_input(input, bgr.data());
+            pack_input(input, bgr.data(), encoding);
             preprocess_us += microseconds() - prep_start;
-            const auto timing = infer(network, model_heads, tile, candidates[i]);
+            const auto timing = infer(network, model_heads, tile, candidates[i], encoding);
             npu_us += timing.finished - timing.started;
         }
         ++pairs;
@@ -724,6 +734,11 @@ void emit_detection(FILE* events, const Sample& sample, const std::vector<nanode
 
 void detect(const char* model, FILE* events, int seconds, const char* replay, const cpu_set_t& cpu_mask)
 {
+    const char* family = std::getenv("RAPTOR_MODEL_FAMILY");
+    const auto encoding = family && std::strcmp(family, "yolov6n") == 0
+        ? BoxEncoding::yolov6n : BoxEncoding::nanodet;
+    if (family && encoding == BoxEncoding::nanodet && std::strcmp(family, "nanodet") != 0)
+        throw std::runtime_error("RAPTOR_MODEL_FAMILY must be nanodet or yolov6n");
     auto capture_period = 100ms;
     const char* capture_stream = std::getenv("RAPTOR_CAPTURE_STREAM");
     const int channel = capture_stream && std::strcmp(capture_stream, "1") == 0 ? 1 : 0;
@@ -749,17 +764,17 @@ void detect(const char* model, FILE* events, int seconds, const char* replay, co
         throw std::runtime_error("motor actuation requires live capture and a calibration file");
     auto network = venus::net_create(venus::DataFormat::NHWC);
     if (!network || network->load_model(model) != 0)
-        throw std::runtime_error("could not load NanoDet");
+        throw std::runtime_error("could not load detector model");
     auto input = network->get_input(0);
     constexpr int edge = nanodet::input_size;
     if (!input || input->shape().size() != 4 || input->shape()[1] != edge ||
         input->shape()[2] != edge)
-        throw std::runtime_error("unexpected NanoDet input geometry");
+        throw std::runtime_error("unexpected detector input geometry");
     input->reshape({1, edge, edge, 4});
     auto* bytes = input->mudata<uint8_t>();
     if (!bytes)
-        throw std::runtime_error("could not map the NanoDet input");
-    const auto model_heads = heads(network->get_output_names());
+        throw std::runtime_error("could not map the detector input");
+    const auto model_heads = heads(network->get_output_names(), encoding);
     const char* framing_mode = std::getenv("RAPTOR_LOG_FRAMING");
     std::optional<framing::Tracker> tracker;
     if (calibration || (framing_mode && std::strcmp(framing_mode, "1") == 0)) {
@@ -779,13 +794,14 @@ void detect(const char* model, FILE* events, int seconds, const char* replay, co
     if (tile_pairs) {
         if (replay)
             throw std::runtime_error("the FS1 tile-pair test requires live capture");
-        detect_tile_pairs(*network, bytes, model_heads, events, seconds, capture_period, overlay,
+        detect_tile_pairs(*network, bytes, model_heads, encoding, events, seconds, capture_period, overlay,
                           tracker ? &*tracker : nullptr, calibration, actuate);
         return;
     }
 
     auto ready = object();
     cJSON_AddStringToObject(ready.get(), "type", "ready");
+    cJSON_AddStringToObject(ready.get(), "model", encoding == BoxEncoding::yolov6n ? "yolov6n" : "nanodet");
     cJSON_AddStringToObject(ready.get(), "motion_source", replay ? "replay" : "live");
     cJSON_AddNumberToObject(ready.get(), "seconds", seconds);
     cJSON_AddNumberToObject(ready.get(), "capture_period_ms", capture_period.count());
@@ -809,13 +825,13 @@ void detect(const char* model, FILE* events, int seconds, const char* replay, co
                (calibration && access(RMD_MOTOR_ACTIVE_PATH, F_OK) == 0);
     };
     try {
-        while (auto sample = next_sample(exchange, bytes)) {
+        while (auto sample = next_sample(exchange, bytes, encoding)) {
             if (view_changed(*sample)) {
                 ++discarded_for_motor;
                 continue;
             }
             std::vector<nanodet::Detection> candidates;
-            const auto timing = infer(*network, model_heads, sample->crop, candidates);
+            const auto timing = infer(*network, model_heads, sample->crop, candidates, encoding);
             auto detections = nanodet::suppress_overlaps(candidates);
             if (view_changed(*sample)) {
                 ++discarded_for_motor;
@@ -892,7 +908,7 @@ int main(int argc, char** argv)
     CPU_SET(0, &npu_cpu);
     if (!events || sched_getaffinity(0, sizeof(allowed), &allowed) != 0 ||
         sched_setaffinity(0, sizeof(npu_cpu), &npu_cpu) != 0 || venus::venus_init(0) != 0) {
-        std::fprintf(stderr, "could not initialize the NanoDet diagnostic\n");
+        std::fprintf(stderr, "could not initialize the NPU detector\n");
         return 1;
     }
     std::signal(SIGINT, stop);

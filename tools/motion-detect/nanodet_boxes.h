@@ -15,6 +15,13 @@ constexpr std::array<const char*, 13> labels{
     "cat", "dog", "horse", "sheep", "cow", "bear",
 };
 
+enum class BoxEncoding { nanodet, yolov6n };
+
+constexpr int regression_channels(BoxEncoding encoding)
+{
+    return encoding == BoxEncoding::nanodet ? 32 : 4;
+}
+
 struct Crop {
     int x, y, edge;
 
@@ -45,7 +52,8 @@ inline float distance(const float* logits)
 }
 
 inline void decode_head(const float* boxes, const float* scores, int stride,
-                        Crop crop, float min_logit, std::vector<Detection>& detections)
+                        Crop crop, float min_logit, std::vector<Detection>& detections,
+                        BoxEncoding encoding = BoxEncoding::nanodet)
 {
     const int side = input_size / stride;
     const float content = std::min(crop.edge, input_size);
@@ -56,12 +64,17 @@ inline void decode_head(const float* boxes, const float* scores, int stride,
         if (*std::max_element(scores_at_cell, scores_at_cell + labels.size()) < min_logit)
             continue;
 
-        const float* offsets = boxes + cell * 32;
-        const float x = (cell % side) * stride;
-        const float y = (cell / side) * stride;
+        const float* offsets = boxes + cell * regression_channels(encoding);
+        const bool distributed = encoding == BoxEncoding::nanodet;
+        // YOLOv6n exports four distances from the center of each grid cell.
+        const float center = distributed ? 0.0f : 0.5f;
+        const float x = (cell % side + center) * stride;
+        const float y = (cell / side + center) * stride;
+        const auto offset = [&](int edge) {
+            return stride * (distributed ? distance(offsets + 8 * edge) : offsets[edge]);
+        };
         std::array<float, 4> box{
-            x - stride * distance(offsets), y - stride * distance(offsets + 8),
-            x + stride * distance(offsets + 16), y + stride * distance(offsets + 24),
+            x - offset(0), y - offset(1), x + offset(2), y + offset(3),
         };
         if (!std::all_of(box.begin(), box.end(), [](float n) { return std::isfinite(n); }))
             continue;

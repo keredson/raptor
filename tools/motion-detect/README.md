@@ -1,6 +1,6 @@
 # T41 motion detector and subject framing
 
-This worker runs NanoDet on the T41 NPU and writes detections and framing decisions as JSONL on file descriptor 3. The T120 setup uses the buffered 640×360 substream for continuous inference and draws boxes and labels on the 3840×2160 main stream. It requires the T41 NPU module, matching Venus headers and runtime, and the buffered RVD build. The worker can also use the IVS motion grid to select 320×320 detection crops from a buffered stream.
+This worker runs NanoDet or YOLOv6n on the T41 NPU and writes detections and framing decisions as JSONL on file descriptor 3. The T120 setup uses the buffered 640×360 substream for continuous inference and draws boxes and labels on the 3840×2160 main stream. It requires the T41 NPU module, matching Venus headers and runtime, and the buffered RVD build. The worker can also use the IVS motion grid to select 320×320 detection crops from a buffered stream.
 
 Build from this directory with the camera toolchain. `CROSS_COMPILE` is the compiler prefix, `VENUS_INCLUDE` and `VENUS_RUNTIME` point to the matching SDK headers and host-side runtime files, and `CAMERA_RUNTIME` is the runtime's absolute path on the camera. The toolchain sysroot must provide the Raptor IPC and common libraries.
 
@@ -32,3 +32,5 @@ LD_LIBRARY_PATH="$CAMERA_RUNTIME" LD_PRELOAD="$CAMERA_RUNTIME/libpthread.so.0" \
 ```
 
 The T120 test launcher, `run-t120-tracking.sh`, uses the boot-scoped directory `/tmp/t120-tracking-live` and the model and Venus libraries under `/opt/t120-fs1-boxes/runtime`. It expects the worker, the calibration as `calibration.json`, and the compatible libc runtime under that staging directory. It restarts the worker and rotates detection JSONL between two 256 KiB files.
+
+The default model family is NanoDet. To use the 320×320 INT8 YOLOv6n-base export with the same 13 labels, set `RAPTOR_MODEL_FAMILY=yolov6n` and pass its model file to the worker. With the test launcher, set `RAPTOR_MODEL_PATH` to that file.
