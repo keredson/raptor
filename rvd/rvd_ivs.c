@@ -384,8 +384,10 @@ static void ivs_process_move_result(rvd_state_t *st, void *result)
 
 	/* Find bounding box of active zones in the grid */
 	int min_col = gx, max_col = -1, min_row = gy, max_row = -1;
+	bool active[RSS_IVS_MAX_ROI] = {false};
 	for (int i = 0; i < total && i < RSS_IVS_MAX_ROI; i++) {
 		if (mr->ret_roi[i]) {
+			active[i] = true;
 			int col = i % gx;
 			int row = i / gx;
 			if (col < min_col)
@@ -402,6 +404,11 @@ static void ivs_process_move_result(rvd_state_t *st, void *result)
 	bool motion = max_col >= 0;
 	int64_t now = rss_timestamp_us();
 	bool prev = atomic_load(&st->ivs_motion);
+
+	pthread_mutex_lock(&st->ivs_det_lock);
+	memcpy(st->ivs_grid_cells, active, sizeof(active));
+	st->ivs_grid_timestamp = now;
+	pthread_mutex_unlock(&st->ivs_det_lock);
 
 	if (motion) {
 		atomic_store(&st->ivs_motion, true);

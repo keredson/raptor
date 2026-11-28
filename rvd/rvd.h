@@ -94,6 +94,7 @@ struct rvd_state {
 	/* Streams */
 	rvd_stream_t streams[RVD_MAX_STREAMS];
 	int stream_count;
+	int raw_reader_pid[RVD_MAX_SENSORS * 3]; /* per-FrameSource depth 1 owner */
 
 	/* Deferred full pipeline reinit (T20 save bayer: the old-SDK VBM
 	 * pool does not survive a RAW flip in place; respond first, then
@@ -178,7 +179,9 @@ struct rvd_state {
 	int ivs_roi_count;  /* total ROI count for move detection */
 	_Atomic int ivs_person_count;
 	rss_ivs_detect_result_t ivs_detections; /* latest persondet results */
-	pthread_mutex_t ivs_det_lock;		/* protects ivs_detections */
+	bool ivs_grid_cells[RSS_IVS_MAX_ROI];
+	int64_t ivs_grid_timestamp;
+	pthread_mutex_t ivs_det_lock;		/* protects detections and grid snapshot */
 };
 
 /* rvd_pipeline.c */
@@ -212,6 +215,8 @@ void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream);
 
 /* rvd_ctrl.c */
 int rvd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata);
+void rvd_raw_queue_release(rvd_state_t *st, int fs_chn);
+void rvd_raw_queue_reap(rvd_state_t *st);
 
 /* rvd_ivs.c */
 int rvd_ivs_init(rvd_state_t *st);

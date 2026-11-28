@@ -14,11 +14,33 @@
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #include <glob.h>
 #include <sys/stat.h>
 
 #include "rvd.h"
+#include "rvd_crop.h"
+
+void rvd_raw_queue_release(rvd_state_t *st, int fs_chn)
+{
+	if (fs_chn < 0 || fs_chn >= RVD_MAX_SENSORS * 3 || !st->raw_reader_pid[fs_chn])
+		return;
+	st->raw_reader_pid[fs_chn] = 0;
+	if (RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0) == RSS_OK)
+		RSS_INFO("raw capture: FS%d queue released", fs_chn);
+	else
+		RSS_WARN("raw capture: could not release FS%d queue", fs_chn);
+}
+
+void rvd_raw_queue_reap(rvd_state_t *st)
+{
+	for (int i = 0; i < RVD_MAX_SENSORS * 3; ++i) {
+		int pid = st->raw_reader_pid[i];
+		if (pid && kill(pid, 0) != 0 && errno == ESRCH)
+			rvd_raw_queue_release(st, i);
+	}
+}
 
 /* White balance mode name lookup */
 static const struct {
@@ -1333,6 +1355,50 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 static int handle_ivs_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
 			  int resp_size)
 {
+	if (strcmp(cmd, "ivs-motion-grid") == 0) {
+		int columns = st->ivs_grid_x;
+		int rows = st->ivs_grid_y;
+		if (!atomic_load(&st->ivs_active) || st->ivs_persondet || st->ivs_base_move ||
+		    columns <= 0 || rows <= 0)
+			return rss_ctrl_resp_error(resp, resp_size, "IVS motion grid inactive");
+
+		const rvd_stream_t *motion_stream = NULL;
+		for (int i = 0; i < st->stream_count; i++) {
+			if (!st->streams[i].is_jpeg && st->streams[i].fs_chn == st->ivs_fs_chn) {
+				motion_stream = &st->streams[i];
+				break;
+			}
+		}
+		if (!motion_stream)
+			return rss_ctrl_resp_error(resp, resp_size, "IVS framesource unavailable");
+
+		bool cells[RSS_IVS_MAX_ROI];
+		pthread_mutex_lock(&st->ivs_det_lock);
+		memcpy(cells, st->ivs_grid_cells, sizeof(cells));
+		int64_t timestamp = st->ivs_grid_timestamp;
+		pthread_mutex_unlock(&st->ivs_det_lock);
+
+		cJSON *r = cJSON_CreateObject();
+		if (!r)
+			return rss_ctrl_resp_error(resp, resp_size, "out of memory");
+		cJSON_AddStringToObject(r, "status", "ok");
+		cJSON_AddNumberToObject(r, "width", motion_stream->fs_cfg.width);
+		cJSON_AddNumberToObject(r, "height", motion_stream->fs_cfg.height);
+		cJSON_AddNumberToObject(r, "columns", columns);
+		cJSON_AddNumberToObject(r, "rows", rows);
+		cJSON_AddNumberToObject(r, "timestamp", (double)timestamp);
+		cJSON *active = cJSON_AddArrayToObject(r, "active_cells");
+		if (!active) {
+			cJSON_Delete(r);
+			return rss_ctrl_resp_error(resp, resp_size, "out of memory");
+		}
+		for (int i = 0; i < st->ivs_roi_count && i < RSS_IVS_MAX_ROI; i++) {
+			if (cells[i])
+				cJSON_AddItemToArray(active, cJSON_CreateNumber(i));
+		}
+		return rss_ctrl_resp_json(resp, resp_size, r);
+	}
+
 	if (strcmp(cmd, "ivs-status") == 0) {
 		bool motion = atomic_load(&st->ivs_motion);
 		int64_t ts = atomic_load(&st->ivs_motion_ts);
@@ -1669,10 +1735,122 @@ static int validate_video_channel(rvd_state_t *st, const char *cmd_json, int *ou
 	return 0;
 }
 
+static int save_detection_crop(const char *cmd_json, rvd_state_t *st, char *resp, int resp_size)
+{
+	char file[256];
+	int x, y, edge, stream = 0;
+	if (rss_json_get_str(cmd_json, "file", file, sizeof(file)) != 0 || file[0] != '/' ||
+	    rss_json_get_int(cmd_json, "x", &x) != 0 || rss_json_get_int(cmd_json, "y", &y) != 0 ||
+	    rss_json_get_int(cmd_json, "edge", &edge) != 0 || x < 0 || y < 0 || edge <= 0 ||
+	    ((x | y | edge) & 1))
+		return rss_ctrl_resp_error(resp, resp_size, "need an absolute file and an even crop");
+	cJSON *request = cJSON_Parse(cmd_json);
+	const cJSON *requested_stream = cJSON_GetObjectItemCaseSensitive(request, "channel");
+	bool valid_stream = !requested_stream ||
+		(cJSON_IsNumber(requested_stream) &&
+		 requested_stream->valuedouble == requested_stream->valueint);
+	if (valid_stream && requested_stream)
+		stream = requested_stream->valueint;
+	cJSON_Delete(request);
+	if (!valid_stream)
+		return rss_ctrl_resp_error(resp, resp_size, "invalid crop channel");
+	if (stream < 0 || stream > 1 || stream >= st->stream_count ||
+	    !atomic_load(&st->stream_active[stream]) || st->streams[stream].is_jpeg ||
+	    st->streams[stream].fs_chn != stream || st->streams[stream].enc_cfg.ivdc)
+		return rss_ctrl_resp_error(resp, resp_size, "buffered framesource unavailable");
+
+	const int channel = st->streams[stream].fs_chn;
+	const int width = st->streams[stream].fs_cfg.width;
+	const int height = st->streams[stream].fs_cfg.height;
+	if (edge > RVD_CROP_MAX_EDGE || edge > width || edge > height ||
+	    x > width - edge || y > height - edge)
+		return rss_ctrl_resp_error(resp, resp_size, "crop outside the framesource");
+
+	size_t crop_bytes = (size_t)edge * edge * 3 / 2;
+	uint8_t *crop = malloc(crop_bytes);
+	if (!crop)
+		return rss_ctrl_resp_error(resp, resp_size, "out of memory");
+
+	int depth;
+	if (RSS_HAL_CALL(st->ops, fs_get_frame_depth, st->hal_ctx, channel, &depth) != 0 ||
+	    (depth == 0 && RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, channel, 1) != 0)) {
+		free(crop);
+		return rss_ctrl_resp_error(resp, resp_size, "could not open the frame queue");
+	}
+
+	rss_frame_info_t info = {0};
+	void *frame = NULL;
+	int64_t started = rss_timestamp_us();
+	int result = RSS_HAL_CALL(st->ops, fs_get_frame, st->hal_ctx, channel, &frame, &info);
+	int64_t acquired = rss_timestamp_us();
+	if (result == 0 && frame && info.pixfmt == RSS_PIXFMT_NV12 &&
+	    info.width == (unsigned)width && info.height == (unsigned)height) {
+		result = rvd_copy_nv12_crop(info.virt_addr, info.size, info.width, info.height,
+					    x, y, edge, crop);
+	} else {
+		result = -EINVAL;
+	}
+	int64_t copied = rss_timestamp_us();
+	int release = frame ? RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, channel, frame) : 0;
+	int restore = depth == 0 ? RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, channel, 0) : 0;
+	if (result != 0 || release != 0 || restore != 0) {
+		free(crop);
+		return rss_ctrl_resp_error(resp, resp_size, "could not acquire and release an NV12 frame");
+	}
+
+	uint8_t *bgr = malloc(RVD_CROP_BGR_BYTES);
+	if (!bgr) {
+		free(crop);
+		return rss_ctrl_resp_error(resp, resp_size, "out of memory");
+	}
+	int64_t conversion_started = rss_timestamp_us();
+	result = rvd_crop_nv12_to_bgr(crop, crop_bytes, edge, edge, 0, 0, edge, bgr);
+	free(crop);
+	int64_t converted = rss_timestamp_us();
+	if (result != 0) {
+		free(bgr);
+		return rss_ctrl_resp_error(resp, resp_size, "could not convert the NV12 crop");
+	}
+
+	char tmp[sizeof(file) + 8];
+	snprintf(tmp, sizeof(tmp), "%s.XXXXXX", file);
+	int fd = mkstemp(tmp);
+	FILE *output = fd >= 0 ? fdopen(fd, "wb") : NULL;
+	bool complete = output && fwrite(bgr, 1, RVD_CROP_BGR_BYTES, output) == RVD_CROP_BGR_BYTES;
+	free(bgr);
+	if (output) {
+		if (fclose(output) != 0)
+			complete = false;
+	} else if (fd >= 0) {
+		close(fd);
+	}
+	if (!complete || rename(tmp, file) != 0) {
+		if (fd >= 0)
+			unlink(tmp);
+		return rss_ctrl_resp_error(resp, resp_size, "could not write detection crop");
+	}
+
+	cJSON *r = cJSON_CreateObject();
+	if (!r)
+		return rss_ctrl_resp_error(resp, resp_size, "out of memory");
+	cJSON_AddStringToObject(r, "status", "ok");
+	cJSON_AddStringToObject(r, "source", stream == 0 ? "main-framesource" : "sub-framesource");
+	cJSON_AddNumberToObject(r, "source_width", width);
+	cJSON_AddNumberToObject(r, "source_height", height);
+	cJSON_AddNumberToObject(r, "timestamp", (double)info.timestamp);
+	cJSON_AddNumberToObject(r, "frame_wait_us", (double)(acquired - started));
+	cJSON_AddNumberToObject(r, "frame_copy_us", (double)(copied - acquired));
+	cJSON_AddNumberToObject(r, "crop_convert_us", (double)(converted - conversion_started));
+	return rss_ctrl_resp_json(resp, resp_size, r);
+}
+
 static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
 			       int resp_size)
 {
 	int chn, vret;
+
+	if (strcmp(cmd, "save-detect-crop") == 0)
+		return save_detection_crop(cmd_json, st, resp, resp_size);
 
 	if (strcmp(cmd, "stream-restart") == 0) {
 		vret = validate_video_channel(st, cmd_json, &chn, resp, resp_size);
@@ -2037,27 +2215,51 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 
 		if (want_raw) {
 			/* raw = NV12 from the framesource. SnapFrame is unreliable on
-			 * a live encoder-bound channel (blocks or ENOTTY, SDK-
-			 * dependent); use the vendor-proven transient-depth pattern:
-			 * SetFrameDepth(1) -> GetFrame -> write -> release -> depth 0.
-			 * channel = video stream index. */
+			 * a live encoder-bound channel. A continuous reader keeps
+			 * a one-frame queue until it exits. Each frame is released
+			 * after copying, independently of the queue lifetime. */
 			if (jpeg_ch < 0 || jpeg_ch >= st->stream_count)
 				return rss_ctrl_resp_error(resp, resp_size, "bad video channel");
 			int fs_chn = st->streams[jpeg_ch].fs_chn;
-			int ret = RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 1);
-			if (ret == RSS_ERR_NOTSUP)
-				return rss_ctrl_resp_error(resp, resp_size,
-							   "raw snap not supported on this SoC");
-			if (ret != 0)
-				return rss_ctrl_resp_error(resp, resp_size,
-							   "frame depth alloc failed (rmem?)");
+			if (fs_chn < 0 || fs_chn >= RVD_MAX_SENSORS * 3)
+				return rss_ctrl_resp_error(resp, resp_size, "bad framesource channel");
+			int pid = 0;
+			bool persistent = rss_json_get_int(cmd_json, "raw_reader_pid", &pid) == 0;
+			int owner = st->raw_reader_pid[fs_chn];
+			if (persistent && (pid <= 1 || (kill(pid, 0) != 0 && errno == ESRCH)))
+				return rss_ctrl_resp_error(resp, resp_size, "invalid raw reader PID");
+			if (persistent && owner && owner != pid)
+				return rss_ctrl_resp_error(resp, resp_size, "framesource has a continuous reader");
+			bool transient = false;
+			if (!owner) {
+				int depth = 0;
+				int ret = RSS_HAL_CALL(st->ops, fs_get_frame_depth, st->hal_ctx, fs_chn, &depth);
+				if (ret != RSS_OK && persistent)
+					return rss_ctrl_resp_error(resp, resp_size, "could not read frame depth");
+				if (ret != RSS_OK)
+					depth = 0; /* preserve one-shot support on older backends */
+				if (depth == 0) {
+					ret = RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 1);
+					if (ret == RSS_ERR_NOTSUP)
+						return rss_ctrl_resp_error(resp, resp_size, "raw snap not supported on this SoC");
+					if (ret != RSS_OK)
+						return rss_ctrl_resp_error(resp, resp_size, "frame depth alloc failed (rmem?)");
+					transient = !persistent;
+					if (persistent) {
+						st->raw_reader_pid[fs_chn] = pid;
+						RSS_INFO("raw capture: FS%d depth 1 held for PID %d", fs_chn, pid);
+					}
+				}
+			}
 
 			rss_frame_info_t info = {0};
 			void *frame = NULL;
-			ret = RSS_HAL_CALL(st->ops, fs_get_frame, st->hal_ctx, fs_chn, &frame,
-					   &info);
+			int ret = RSS_HAL_CALL(st->ops, fs_get_frame, st->hal_ctx, fs_chn, &frame, &info);
 			if (ret != 0 || !frame || !info.virt_addr || info.size == 0) {
-				RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
+				if (ret == RSS_OK && frame)
+					RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, fs_chn, frame);
+				if (transient)
+					RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
 				return rss_ctrl_resp_error(resp, resp_size,
 							   "raw frame grab failed");
 			}
@@ -2071,7 +2273,8 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 				close(fd);
 			}
 			RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, fs_chn, frame);
-			RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
+			if (transient)
+				RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
 			if (fd < 0 || wr != (ssize_t)info.size || rename(tmp, file) != 0) {
 				unlink(tmp);
 				return rss_ctrl_resp_error(resp, resp_size, strerror(errno));

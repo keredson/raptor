@@ -1989,8 +1989,10 @@ void rvd_stream_stop(rvd_state_t *st, int idx)
 
 	/* Disable framesource (JPEG shares FS, caller handles ordering;
 	 * a graphless backend answers NOTSUP and that is fine) */
-	if (!s->is_jpeg)
+	if (!s->is_jpeg) {
+		rvd_raw_queue_release(st, s->fs_chn);
 		RSS_HAL_CALL(st->ops, fs_disable_channel, st->hal_ctx, s->fs_chn);
+	}
 
 	RSS_DEBUG("stream%d stopped", idx);
 }

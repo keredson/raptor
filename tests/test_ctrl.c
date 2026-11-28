@@ -16,9 +16,11 @@
 #include <string.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <unistd.h>
 
 #include "greatest.h"
 #include "../rvd/rvd.h"
+#include "../rvd/rvd_crop.h"
 
 /* ── Recording HAL layer ──
  *
@@ -433,6 +435,97 @@ static int call(const char *json)
 {
 	memset(resp, 0, sizeof(resp));
 	return rvd_ctrl_handler(json, resp, sizeof(resp), &st);
+}
+
+static uint8_t crop_frame[24];
+static int crop_depth, crop_channel, crop_releases;
+static size_t crop_frame_size;
+
+static int crop_get_depth(void *ctx, int channel, int *depth)
+{
+	(void)ctx;
+	crop_channel = channel;
+	*depth = crop_depth;
+	return 0;
+}
+
+static int crop_set_depth(void *ctx, int channel, int depth)
+{
+	(void)ctx;
+	(void)channel;
+	crop_depth = depth;
+	return 0;
+}
+
+static int crop_get_frame(void *ctx, int channel, void **frame, rss_frame_info_t *info)
+{
+	(void)ctx;
+	crop_channel = channel;
+	*frame = crop_frame;
+	*info = (rss_frame_info_t){.width = 4, .height = 4, .pixfmt = RSS_PIXFMT_NV12,
+				  .size = crop_frame_size, .virt_addr = crop_frame, .timestamp = 123};
+	return 0;
+}
+
+static int crop_release_frame(void *ctx, int channel, void *frame)
+{
+	(void)ctx;
+	(void)channel;
+	if (frame != crop_frame)
+		return -1;
+	crop_releases++;
+	return 0;
+}
+
+TEST buffered_crop_uses_main_frame_and_releases_it(void)
+{
+	setup();
+	atomic_store(&st.stream_active[0], true);
+	st.streams[0].fs_cfg.width = 4;
+	st.streams[0].fs_cfg.height = 4;
+	ops.fs_get_frame_depth = crop_get_depth;
+	ops.fs_set_frame_depth = crop_set_depth;
+	ops.fs_get_frame = crop_get_frame;
+	ops.fs_release_frame = crop_release_frame;
+	crop_channel = -1;
+	crop_depth = 0;
+	crop_releases = 0;
+	crop_frame_size = sizeof(crop_frame);
+	memset(crop_frame, 128, sizeof(crop_frame));
+	crop_frame[2] = crop_frame[3] = crop_frame[6] = crop_frame[7] = 180;
+
+	char file[] = "/tmp/raptor-crop-test.XXXXXX";
+	int fd = mkstemp(file);
+	ASSERT(fd >= 0);
+	close(fd);
+	char cmd[160];
+	snprintf(cmd, sizeof(cmd), "{\"cmd\":\"save-detect-crop\",\"file\":\"%s\",\"x\":2,\"y\":0,\"edge\":2}", file);
+	call(cmd);
+	ASSERT(strstr(resp, "\"source\":\"main-framesource\"") != NULL);
+	ASSERT(strstr(resp, "\"timestamp\":123") != NULL);
+	ASSERT_EQ(0, crop_channel);
+	ASSERT_EQ(0, crop_depth);
+	ASSERT_EQ(1, crop_releases);
+	FILE *image = fopen(file, "rb");
+	ASSERT(image != NULL);
+	ASSERT_EQ(0, fgetc(image));
+	const long center = (159 * RVD_CROP_INPUT_SIZE + 159) * 3;
+	ASSERT_EQ(0, fseek(image, center, SEEK_SET));
+	ASSERT_EQ(180, fgetc(image));
+	ASSERT_EQ(0, fseek(image, 0, SEEK_END));
+	ASSERT_EQ(RVD_CROP_BGR_BYTES, ftell(image));
+	fclose(image);
+
+	/* Invalid NV12 must release the frame and restore the temporary queue. */
+	crop_frame_size--;
+	call(cmd);
+	ASSERT(strstr(resp, "\"error\"") != NULL);
+	ASSERT_EQ(0, crop_depth);
+	ASSERT_EQ(2, crop_releases);
+	ASSERT_EQ(180, crop_frame[2]);
+	unlink(file);
+	teardown();
+	PASS();
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -1457,6 +1550,7 @@ SUITE(ctrl_suite)
 	RUN_TEST(ivs_detections_blocked_when_inactive);
 	RUN_TEST(ivs_set_sensitivity_blocked_when_inactive);
 	RUN_TEST(ivs_status_works_regardless_of_active);
+	RUN_TEST(buffered_crop_uses_main_frame_and_releases_it);
 
 	/* Dispatch / error */
 	RUN_TEST(unknown_command_returns_error);

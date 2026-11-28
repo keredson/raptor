@@ -70,6 +70,8 @@ const struct help_entry help_entries[] = {
 	{"rvd", "save <format> <file> [ch]            Save a snapshot (jpeg | raw = NV12 | bayer = "
 		"sensor RAW)"
 		"from video ch)"},
+	{"rvd", "save-detect-crop <file> <x> <y> <edge> [ch]  Save a BGR crop from a buffered frame"},
+	{"rvd", "ivs-motion-grid                     Show active motion cells"},
 	{"rvd", "request-pskip <ch>                  Request P-skip"},
 	{"rvd", "request-gdr <ch> <frames>           Request GDR"},
 	{"rvd", "set-brightness <val>                ISP brightness (0-255)"},

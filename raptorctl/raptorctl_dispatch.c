@@ -101,6 +101,9 @@ static const struct cmd_arg args_resolution[] = {
 
 static const struct cmd_arg args_save[] = {
 	{"format", A_STR}, {"file", A_STR}, {"channel", A_INT}, {NULL, A_END}};
+static const struct cmd_arg args_save_detect_crop[] = {
+	{"file", A_STR}, {"x", A_INT}, {"y", A_INT}, {"edge", A_INT}, {"channel", A_INT},
+	{NULL, A_END}};
 
 static const struct cmd_arg args_ns[] = {{"value", A_INT}, {"level", A_INT}, {NULL, A_END}};
 
@@ -208,6 +211,7 @@ static const struct cmd_def cmd_table[] = {
 	{"set-resolution", NULL, 3, args_resolution},
 	{"set-jpeg-quality", NULL, 2, args_ch_val},
 	{"save", NULL, 2, args_save},
+	{"save-detect-crop", NULL, 4, args_save_detect_crop},
 	{"set-rc-mode", NULL, 2, args_rc_mode},
 
 	/* Audio */

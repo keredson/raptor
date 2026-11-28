@@ -553,6 +553,7 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 		}
 
 		/* Check control socket */
+		rvd_raw_queue_reap(st);
 		if (epoll_fd >= 0) {
 			struct epoll_event events[4];
 			int n = epoll_wait(epoll_fd, events, 4, 100);
