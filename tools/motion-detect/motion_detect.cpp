@@ -30,6 +30,7 @@ extern "C" int motion_overlay_submit(const char* json);
 extern "C" {
 #include "../../rvd/rvd_crop.h"
 }
+#include "fs2_aip.h"
 
 namespace {
 
@@ -91,12 +92,14 @@ Json command(const char* verb, const char* path = nullptr, Crop crop = {}, int c
     cJSON_AddStringToObject(message.get(), "cmd", verb);
     if (path) {
         cJSON_AddStringToObject(message.get(), "file", path);
-        cJSON_AddNumberToObject(message.get(), "channel", channel);
         if (std::strcmp(verb, "save") == 0) {
+            cJSON_AddNumberToObject(message.get(),
+                channel == RVD_DETECTION_FS_CHANNEL ? "framesource" : "channel", channel);
             cJSON_AddStringToObject(message.get(), "format", "raw");
             if (continuous)
                 cJSON_AddNumberToObject(message.get(), "raw_reader_pid", getpid());
         } else {
+            cJSON_AddNumberToObject(message.get(), "channel", channel);
             cJSON_AddNumberToObject(message.get(), "x", crop.x);
             cJSON_AddNumberToObject(message.get(), "y", crop.y);
             cJSON_AddNumberToObject(message.get(), "edge", crop.edge);
@@ -472,11 +475,16 @@ InferenceTiming infer(venus::BaseNet& network, const std::vector<Head>& model_he
     return {start, finish};
 }
 
-void add_box(cJSON* detections, const nanodet::Detection& box, float scale)
+std::array<float, 4> scale_box(std::array<float, 4> xyxy, framing::Point scale)
 {
-    auto xyxy = box.xyxy;
-    for (auto& coordinate : xyxy)
-        coordinate *= scale;
+    for (size_t i = 0; i < xyxy.size(); ++i)
+        xyxy[i] *= scale[i % 2];
+    return xyxy;
+}
+
+void add_box(cJSON* detections, const nanodet::Detection& box, framing::Point scale)
+{
+    const auto xyxy = scale_box(box.xyxy, scale);
     cJSON* entry = cJSON_CreateObject();
     cJSON_AddStringToObject(entry, "label", nanodet::labels[box.category]);
     cJSON_AddNumberToObject(entry, "score", 1 / (1 + std::exp(-box.logit)));
@@ -488,10 +496,10 @@ void add_boxes(cJSON* event, const std::vector<nanodet::Detection>& boxes)
 {
     cJSON* detections = cJSON_AddArrayToObject(event, "boxes");
     for (const auto& box : boxes)
-        add_box(detections, box, 1.0f);
+        add_box(detections, box, {1, 1});
 }
 
-int publish_overlay(const std::vector<nanodet::Detection>& boxes, float scale)
+int publish_overlay(const std::vector<nanodet::Detection>& boxes, framing::Point scale)
 {
     auto message = object();
     cJSON* visible = cJSON_AddArrayToObject(message.get(), "boxes");
@@ -539,19 +547,24 @@ bool consider_motor_move(cJSON* row, const framing::Decision& decision,
     return result == 1;
 }
 
-void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vector<Head>& model_heads,
-                       BoxEncoding encoding,
+void detect_tile_pairs(venus::BaseNet& network, venus::Tensor& input, uint8_t* dma_frame,
+                       const std::vector<Head>& model_heads, BoxEncoding encoding,
                        FILE* events, int seconds, std::chrono::milliseconds period, bool overlay,
                        framing::Tracker* tracker,
                        const std::optional<framing::MotorCalibration>& calibration, bool actuate)
 {
-    constexpr int width = 640, height = 360;
-    constexpr int channel = 1;
-    constexpr float main_scale = static_cast<float>(source_width) / width;
-    constexpr std::array<Crop, 2> tiles{{{0, 0, height}, {width - height, 0, height}}};
+    const bool hardware = dma_frame != nullptr;
+    const int width = hardware ? fs2::width : 640;
+    const int height = hardware ? fs2::height : 360;
+    const int channel = hardware ? RVD_DETECTION_FS_CHANNEL : 1;
+    const size_t frame_bytes = width * height * 3 / 2;
+    const framing::Point main_scale{
+        static_cast<float>(source_width) / width, static_cast<float>(source_height) / height};
+    const std::array<Crop, 2> tiles{{{0, 0, height}, {width - height, 0, height}}};
     const CapturePath file;
-    std::vector<uint8_t> frame(width * height * 3 / 2);
-    std::vector<uint8_t> bgr(image_bytes);
+    std::vector<uint8_t> frame(hardware ? 0 : frame_bytes);
+    std::vector<uint8_t> bgr(hardware ? 0 : image_bytes);
+    auto* pixels = hardware ? dma_frame : frame.data();
     MotorWatch motor(calibration ? calibration->settle_ms : 0);
     unsigned previous_generation = motor.gate.generation;
     std::optional<std::array<int, 2>> motor_position;
@@ -559,7 +572,7 @@ void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vecto
 
     auto ready = object();
     cJSON_AddStringToObject(ready.get(), "type", "ready");
-    cJSON_AddStringToObject(ready.get(), "mode", "fs1-two-tiles");
+    cJSON_AddStringToObject(ready.get(), "mode", hardware ? "fs2-two-tiles" : "fs1-two-tiles");
     cJSON_AddStringToObject(ready.get(), "model", encoding == BoxEncoding::yolov6n ? "yolov6n" : "nanodet");
     cJSON_AddNumberToObject(ready.get(), "capture_stream", channel);
     cJSON_AddNumberToObject(ready.get(), "width", width);
@@ -616,25 +629,51 @@ void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vecto
             continue;
         }
         if (number(result.get(), "width") != width || number(result.get(), "height") != height ||
-            number(result.get(), "bytes") != frame.size())
-            throw std::runtime_error("unexpected FS1 snapshot dimensions");
+            number(result.get(), "bytes") != frame_bytes)
+            throw std::runtime_error("unexpected detector snapshot dimensions");
         {
-            std::unique_ptr<FILE, CloseFile> pixels(std::fopen(file.path, "rb"));
-            if (!pixels || std::fread(frame.data(), 1, frame.size(), pixels.get()) != frame.size())
-                throw std::runtime_error("could not read the FS1 snapshot");
+            std::unique_ptr<FILE, CloseFile> snapshot(std::fopen(file.path, "rb"));
+            if (!snapshot || std::fread(pixels, 1, frame_bytes, snapshot.get()) != frame_bytes)
+                throw std::runtime_error("could not read the detector snapshot");
         }
         const auto captured = microseconds();
         motor.suppressed(captured);
         const bool motor_active_at_capture = motor.gate.active;
-        long long preprocess_us = 0, npu_us = 0;
+        long long preprocess_us = 0, aip_us = 0, npu_us = 0;
+        if (hardware) {
+            const auto prep_start = microseconds();
+            if (__aie_flushcache_dir(dma_frame, fs2::input_bytes, fs2::dma_to_device) != 0)
+                throw std::runtime_error("could not flush the FS2 DMA frame");
+            preprocess_us += microseconds() - prep_start;
+        }
         std::array<std::vector<nanodet::Detection>, 2> candidates;
         for (size_t i = 0; i < tiles.size(); ++i) {
             const auto& tile = tiles[i];
             const auto prep_start = microseconds();
-            if (rvd_crop_nv12_to_bgr(frame.data(), frame.size(), width, height,
-                                     tile.x, tile.y, tile.edge, bgr.data()) != 0)
-                throw std::runtime_error("could not convert the FS1 tile");
-            pack_input(input, bgr.data(), encoding);
+            auto* input_pixels = input.mudata<uint8_t>();
+            if (!input_pixels)
+                throw std::runtime_error("could not map the detector input");
+            if (hardware) {
+                DdrMapping mapping{};
+                get_ddr_memory_info(&mapping);
+                const auto source = fs2::physical_address(mapping, dma_frame, fs2::input_bytes);
+                const auto dest = fs2::physical_address(mapping, input_pixels, fs2::output_bytes);
+                if (!source || !dest ||
+                    __aie_flushcache_dir(input_pixels, fs2::output_bytes, fs2::dma_bidirectional) != 0)
+                    throw std::runtime_error("could not prepare the FS2 DMA buffers");
+                const auto aip_start = microseconds();
+                const auto converted = fs2::convert_tile(source, dest, tile.x,
+                                                         encoding == BoxEncoding::yolov6n);
+                aip_us += microseconds() - aip_start;
+                if (converted != 0 ||
+                    __aie_flushcache_dir(input_pixels, fs2::output_bytes, fs2::dma_from_device) != 0)
+                    throw std::runtime_error("could not convert the FS2 tile with AIP");
+            } else {
+                if (rvd_crop_nv12_to_bgr(pixels, frame_bytes, width, height,
+                                         tile.x, tile.y, tile.edge, bgr.data()) != 0)
+                    throw std::runtime_error("could not convert the FS1 tile");
+                pack_input(input_pixels, bgr.data(), encoding);
+            }
             preprocess_us += microseconds() - prep_start;
             const auto timing = infer(network, model_heads, tile, candidates[i], encoding);
             npu_us += timing.finished - timing.started;
@@ -651,6 +690,8 @@ void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vecto
         cJSON_AddNumberToObject(event.get(), "captured_us", captured);
         cJSON_AddNumberToObject(event.get(), "capture_us", captured - microseconds(frame_start));
         cJSON_AddNumberToObject(event.get(), "preprocess_us", preprocess_us);
+        if (hardware)
+            cJSON_AddNumberToObject(event.get(), "aip_us", aip_us);
         cJSON_AddNumberToObject(event.get(), "npu_us", npu_us);
         cJSON_AddNumberToObject(event.get(), "boxes_ready_us", microseconds());
         cJSON_AddBoolToObject(event.get(), "motor_active_at_capture", motor_active_at_capture);
@@ -664,9 +705,7 @@ void detect_tile_pairs(venus::BaseNet& network, uint8_t* input, const std::vecto
             std::vector<framing::Observation> observations;
             observations.reserve(detections.size());
             for (const auto& box : detections) {
-                auto xyxy = box.xyxy;
-                for (float& coordinate : xyxy)
-                    coordinate *= main_scale;
+                const auto xyxy = scale_box(box.xyxy, main_scale);
                 observations.push_back({xyxy, 1 / (1 + std::exp(-box.logit)), box.category,
                                         box.horizontal_tile_clip});
             }
@@ -729,7 +768,7 @@ void emit_detection(FILE* events, const Sample& sample, const std::vector<nanode
     add_boxes(event.get(), boxes);
     emit(events, event);
     if (overlay)
-        publish_overlay(boxes, 1.0f);
+        publish_overlay(boxes, {1, 1});
 }
 
 void detect(const char* model, FILE* events, int seconds, const char* replay, const cpu_set_t& cpu_mask)
@@ -741,10 +780,11 @@ void detect(const char* model, FILE* events, int seconds, const char* replay, co
         throw std::runtime_error("RAPTOR_MODEL_FAMILY must be nanodet or yolov6n");
     auto capture_period = 100ms;
     const char* capture_stream = std::getenv("RAPTOR_CAPTURE_STREAM");
+    const bool hardware = capture_stream && std::strcmp(capture_stream, "2") == 0;
     const int channel = capture_stream && std::strcmp(capture_stream, "1") == 0 ? 1 : 0;
     const int main_scale = channel == 0 ? 1 : 6;
     const char* tile_mode = std::getenv("RAPTOR_FS1_TWO_TILES");
-    const bool tile_pairs = tile_mode && std::strcmp(tile_mode, "1") == 0;
+    const bool tile_pairs = hardware || (tile_mode && std::strcmp(tile_mode, "1") == 0);
     const char* overlay_mode = std::getenv("RAPTOR_DETECTION_OSD");
     const bool overlay = overlay_mode && std::strcmp(overlay_mode, "1") == 0;
     if (const char* value = std::getenv("RAPTOR_CAPTURE_PERIOD_MS")) {
@@ -762,6 +802,10 @@ void detect(const char* model, FILE* events, int seconds, const char* replay, co
     bool actuate = actuation && std::strcmp(actuation, "1") == 0;
     if (actuate && (!calibration || replay))
         throw std::runtime_error("motor actuation requires live capture and a calibration file");
+    std::unique_ptr<void, decltype(&venus::nmem_free)> dma_frame(
+        hardware ? venus::nmem_memalign(64, fs2::input_bytes) : nullptr, venus::nmem_free);
+    if (hardware && !dma_frame)
+        throw std::runtime_error("could not allocate the FS2 DMA frame");
     auto network = venus::net_create(venus::DataFormat::NHWC);
     if (!network || network->load_model(model) != 0)
         throw std::runtime_error("could not load detector model");
@@ -793,8 +837,9 @@ void detect(const char* model, FILE* events, int seconds, const char* replay, co
     }
     if (tile_pairs) {
         if (replay)
-            throw std::runtime_error("the FS1 tile-pair test requires live capture");
-        detect_tile_pairs(*network, bytes, model_heads, encoding, events, seconds, capture_period, overlay,
+            throw std::runtime_error("the tile-pair tracker requires live capture");
+        detect_tile_pairs(*network, *input, static_cast<uint8_t*>(dma_frame.get()), model_heads,
+                          encoding, events, seconds, capture_period, overlay,
                           tracker ? &*tracker : nullptr, calibration, actuate);
         return;
     }

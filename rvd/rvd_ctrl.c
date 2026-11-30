@@ -2218,9 +2218,19 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			 * a live encoder-bound channel. A continuous reader keeps
 			 * a one-frame queue until it exits. Each frame is released
 			 * after copying, independently of the queue lifetime. */
-			if (jpeg_ch < 0 || jpeg_ch >= st->stream_count)
-				return rss_ctrl_resp_error(resp, resp_size, "bad video channel");
-			int fs_chn = st->streams[jpeg_ch].fs_chn;
+			int fs_chn;
+			int framesource;
+			if (rss_json_get_int(cmd_json, "framesource", &framesource) == 0) {
+				if (framesource != RVD_DETECTION_FS_CHANNEL ||
+				    !st->detection_fs_running)
+					return rss_ctrl_resp_error(resp, resp_size,
+								   "detection framesource unavailable");
+				fs_chn = framesource;
+			} else {
+				if (jpeg_ch < 0 || jpeg_ch >= st->stream_count)
+					return rss_ctrl_resp_error(resp, resp_size, "bad video channel");
+				fs_chn = st->streams[jpeg_ch].fs_chn;
+			}
 			if (fs_chn < 0 || fs_chn >= RVD_MAX_SENSORS * 3)
 				return rss_ctrl_resp_error(resp, resp_size, "bad framesource channel");
 			int pid = 0;

@@ -15,9 +15,77 @@
 #include <unistd.h>
 
 #include "rvd.h"
+#include "rvd_crop.h"
 #include "rvd_ring_size.h"
 
 #define RVD_PAGE_SIZE 4096u
+
+static void rvd_detection_fs_create(rvd_state_t *st)
+{
+	const char *enable = getenv("RAPTOR_DETECTION_FS2");
+	if (!enable || strcmp(enable, "1") != 0)
+		return;
+	if (st->sensor_count != 1 || st->stream_count < 2 || st->streams[0].enc_cfg.ivdc ||
+	    st->streams[0].fs_chn != 0 || st->streams[1].fs_chn != 1) {
+		RSS_WARN("Detection FS2 requires buffered FS0 and FS1 on one sensor");
+		return;
+	}
+	for (int i = 0; i < st->stream_count; i++) {
+		if (st->streams[i].fs_chn == RVD_DETECTION_FS_CHANNEL) {
+			RSS_WARN("Detection FS2 is already in use");
+			return;
+		}
+	}
+
+	const rss_fs_config_t cfg = {
+		.width = RVD_DETECTION_FS_WIDTH,
+		.height = RVD_DETECTION_FS_HEIGHT,
+		.pixfmt = RSS_PIXFMT_NV12,
+		.fps_num = st->streams[0].fs_cfg.fps_num,
+		.fps_den = st->streams[0].fs_cfg.fps_den,
+		.nr_vbs = 2,
+		.chn_type = st->streams[0].fs_cfg.chn_type,
+		.scaler = {
+			.enable = true,
+			.out_width = RVD_DETECTION_FS_WIDTH,
+			.out_height = RVD_DETECTION_FS_HEIGHT,
+		},
+	};
+	int rc = RSS_HAL_CALL(st->ops, fs_create_channel, st->hal_ctx, RVD_DETECTION_FS_CHANNEL,
+			      &cfg);
+	st->detection_fs_created = rc == RSS_OK;
+	if (!st->detection_fs_created)
+		RSS_WARN("Could not create detection FS2: %d", rc);
+}
+
+void rvd_detection_fs_start(rvd_state_t *st)
+{
+	if (!st->detection_fs_created)
+		return;
+	int rc = RSS_HAL_CALL(st->ops, fs_enable_channel, st->hal_ctx, RVD_DETECTION_FS_CHANNEL);
+	if (rc != RSS_OK) {
+		RSS_WARN("Could not start detection FS2: %d", rc);
+		return;
+	}
+	rc = RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, RVD_DETECTION_FS_CHANNEL, 1);
+	if (rc != RSS_OK) {
+		RSS_WARN("Could not set detection FS2 frame depth: %d", rc);
+		RSS_HAL_CALL(st->ops, fs_disable_channel, st->hal_ctx, RVD_DETECTION_FS_CHANNEL);
+		return;
+	}
+	st->detection_fs_running = true;
+	RSS_INFO("Detection FS2 running at %dx%d", RVD_DETECTION_FS_WIDTH,
+		 RVD_DETECTION_FS_HEIGHT);
+}
+
+void rvd_detection_fs_stop(rvd_state_t *st)
+{
+	if (!st->detection_fs_running)
+		return;
+	st->detection_fs_running = false;
+	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, RVD_DETECTION_FS_CHANNEL, 0);
+	RSS_HAL_CALL(st->ops, fs_disable_channel, st->hal_ctx, RVD_DETECTION_FS_CHANNEL);
+}
 
 /* Map HAL profile enum (0=base,1=main,2=high) to H.264 profile_idc */
 static uint8_t rvd_profile_idc(int profile)
@@ -1469,6 +1537,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 		RSS_HAL_CALL(st->ops, fs_set_fifo, st->hal_ctx, fsc, 0);
 		RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fsc, 0);
 	}
+	rvd_detection_fs_create(st);
 
 	/* ── 6. OSD config (pool sizing + mode selection) ── */
 	st->osd_enabled = rss_config_get_bool(cfg, "osd", "enabled", true);
@@ -2141,6 +2210,10 @@ void rvd_pipeline_deinit(rvd_state_t *st)
 
 	/* Destroy framesource channels (Layer 1 — only on full shutdown;
 	 * NOTSUP from a graphless backend is fine) */
+	if (st->detection_fs_created) {
+		RSS_HAL_CALL(st->ops, fs_destroy_channel, st->hal_ctx, RVD_DETECTION_FS_CHANNEL);
+		st->detection_fs_created = false;
+	}
 	for (int i = st->stream_count - 1; i >= 0; i--) {
 		if (!st->streams[i].is_jpeg)
 			RSS_HAL_CALL(st->ops, fs_destroy_channel, st->hal_ctx,

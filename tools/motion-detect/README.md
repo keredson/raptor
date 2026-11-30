@@ -21,6 +21,8 @@ Set `RAPTOR_CAPTURE_STREAM=1` to crop the buffered 640×360 substream. Detection
 
 Set `RAPTOR_CAPTURE_STREAM=1 RAPTOR_FS1_TWO_TILES=1 RAPTOR_CAPTURE_PERIOD_MS=250` for continuous substream inference. The worker takes one 640×360 NV12 snapshot and downsizes two overlapping 360×360 crops to 320×320. Each JSONL row reports the merged boxes in 640×360 coordinates and timings for both passes. With `RAPTOR_DETECTION_OSD=1`, RVD displays detections at 50% confidence or higher with labels inside the boxes. Inference and overlays continue through movement and settling. When a frame capture fails temporarily, the worker keeps its model and raw queue loaded and records the missed capture.
 
+On the buffered T120, start RVD with `RAPTOR_DETECTION_FS2=1` and the worker with `RAPTOR_CAPTURE_STREAM=2` to use hardware preprocessing. RVD starts a 576×320 NV12 FrameSource using the ISP scaler. AIP converts two overlapping 320×320 crops directly into the NPU input using the model's color order. The worker reports box coordinates in the capture geometry and maps them independently on both axes for the 4K overlay and steering.
+
 Set `RAPTOR_LOG_FRAMING=1` to log prospective view shifts. `RAPTOR_MOTOR_CALIBRATION` points to the calibration JSON and adds motor targets to those decisions. To enable tracking movement, start a Thingino Motors daemon that supports guarded tracking requests and set `RAPTOR_ACTUATE_FRAMING=1`. The tracker waits for movement and settling before sending a new steering command. It uses detection confidence, motion, and the 20% edge trigger to aim for a 30% inset. It can make one follow-through pan of up to 20% of the frame width after losing a confirmed person at an edge. Set `RAPTOR_CENTER_TRACKS=0` to disable delayed centering.
 
 ```sh
@@ -31,6 +33,6 @@ LD_LIBRARY_PATH="$CAMERA_RUNTIME" LD_PRELOAD="$CAMERA_RUNTIME/libpthread.so.0" \
     ./motion-detect /path/to/model.bin 120 3>detections.jsonl
 ```
 
-The T120 test launcher, `run-t120-tracking.sh`, uses the boot-scoped directory `/tmp/t120-tracking-live` and the model and Venus libraries under `/opt/t120-fs1-boxes/runtime`. It expects the worker, the calibration as `calibration.json`, and the compatible libc runtime under that staging directory. It restarts the worker and rotates detection JSONL between two 256 KiB files.
+The T120 test launcher, `run-t120-tracking.sh`, uses the boot-scoped directory `/tmp/t120-tracking-live` and the model and Venus libraries under `/opt/t120-fs1-boxes/runtime`. It expects the worker, the calibration as `calibration.json`, and the compatible libc runtime under that staging directory. It defaults to a 200 ms capture period (5 Hz). It restarts the worker and rotates detection JSONL between two 256 KiB files.
 
 The default model family is NanoDet. To use the 320×320 INT8 YOLOv6n-base export with the same 13 labels, set `RAPTOR_MODEL_FAMILY=yolov6n` and pass its model file to the worker. With the test launcher, set `RAPTOR_MODEL_PATH` to that file.

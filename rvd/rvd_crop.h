@@ -7,6 +7,9 @@
 #define RVD_CROP_INPUT_SIZE 320
 #define RVD_CROP_MAX_EDGE 1280
 #define RVD_CROP_BGR_BYTES (RVD_CROP_INPUT_SIZE * RVD_CROP_INPUT_SIZE * 3)
+#define RVD_DETECTION_FS_CHANNEL 2
+#define RVD_DETECTION_FS_WIDTH 576
+#define RVD_DETECTION_FS_HEIGHT RVD_CROP_INPUT_SIZE
 
 /* Copy a packed NV12 square. The output holds edge * edge * 3 / 2 bytes. */
 int rvd_copy_nv12_crop(const uint8_t *data, size_t bytes, unsigned width, unsigned height,

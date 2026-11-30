@@ -95,6 +95,8 @@ struct rvd_state {
 	rvd_stream_t streams[RVD_MAX_STREAMS];
 	int stream_count;
 	int raw_reader_pid[RVD_MAX_SENSORS * 3]; /* per-FrameSource depth 1 owner */
+	bool detection_fs_created;
+	bool detection_fs_running;
 
 	/* Deferred full pipeline reinit (T20 save bayer: the old-SDK VBM
 	 * pool does not survive a RAW flip in place; respond first, then
@@ -187,6 +189,8 @@ struct rvd_state {
 /* rvd_pipeline.c */
 int rvd_pipeline_init(rvd_state_t *st);
 void rvd_pipeline_deinit(rvd_state_t *st);
+void rvd_detection_fs_start(rvd_state_t *st);
+void rvd_detection_fs_stop(rvd_state_t *st);
 
 /* Per-stream lifecycle (hot restart) */
 int rvd_stream_init(rvd_state_t *st, int idx);
