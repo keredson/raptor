@@ -39,3 +39,20 @@ Set `[motion] fs2_tracking = boxes` and enable ISP OSD in RVD. Set
 `RAPTOR_DETECTION_OSD=1` when launching the worker. RVD shows up to three
 detections of at least 50% confidence on the main stream. Labels fit inside
 the upper-left corner and the boxes expire when updates stop.
+
+## Pan and tilt
+
+Set `RAPTOR_ACTUATE_FRAMING=1` and point `RAPTOR_MOTOR_CALIBRATION` at the
+camera's calibration JSON. The included example contains the T120's measured
+logical motor step calibration. The motor daemon must support guarded
+tracking requests.
+
+Tracking biases people toward more headroom and starts correcting at the
+20% edge margin. It aims for a 30% inset and can follow through once after a
+confirmed person leaves at an edge. Detection and overlays continue during
+moves. Steering waits until the view has settled.
+
+The worker saves the pose before its first accepted move and returns after
+15 seconds without a confirmed target. A manual re-aim cancels the saved
+return. The default capture period is 200 ms. `RAPTOR_CAPTURE_PERIOD_MS`
+accepts 100 to 1000 ms for testing.

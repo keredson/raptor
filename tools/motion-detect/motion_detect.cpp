@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <sched.h>
 #include <stdexcept>
 #include <string>
@@ -15,7 +16,9 @@
 
 #include <cJSON.h>
 #include "fs2_aip.h"
+#include "motor_preview.h"
 #include "yolov6_boxes.h"
+#include "motor_gate.h"
 #include "venus.h"
 
 extern "C" int motion_rvd_request(const char* request, char** response);
@@ -41,6 +44,11 @@ void stop(int)
     interrupted = 1;
 }
 
+long long microseconds(Clock::time_point time = Clock::now())
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
+}
+
 Json object()
 {
     return Json(cJSON_CreateObject(), cJSON_Delete);
@@ -58,6 +66,14 @@ double number(const cJSON* value, const char* key)
         throw std::runtime_error(std::string("missing numeric field ") + key);
     return member->valuedouble;
 }
+
+struct MotorWatch {
+    motor_gate_t gate;
+    explicit MotorWatch(int settle_ms) { motor_gate_init(&gate, settle_ms); }
+    ~MotorWatch() { motor_gate_close(&gate); }
+
+    bool suppressed(long long now) { return motor_gate_poll(&gate, now); }
+};
 
 struct CapturePath {
     char path[sizeof("/tmp/t120-motion.XXXXXX")] = "/tmp/t120-motion.XXXXXX";
@@ -183,9 +199,73 @@ void publish_overlay(const std::vector<yolov6::Detection>& boxes, std::array<flo
         motion_overlay_submit(packet);
 }
 
+struct TrackingPose {
+    std::array<int, 2> start;
+    std::array<int, 2> last_target;
+    std::optional<Clock::time_point> quiet_since;
+};
+
+template <typename ViewChanged>
+void steer(framing::Tracker& tracker, const framing::Decision& decision,
+           const framing::MotorCalibration& calibration, bool& actuate,
+           std::optional<TrackingPose>& pose, Clock::time_point captured,
+           ViewChanged view_changed)
+{
+    if (!actuate)
+        return;
+
+    const bool following = decision.camera_shift_px != framing::Point{};
+    if (pose) {
+        if (decision.active_tracks || following)
+            pose->quiet_since.reset();
+        else if (!pose->quiet_since)
+            pose->quiet_since = captured;
+    }
+    const bool returning = pose && pose->quiet_since && captured - *pose->quiet_since >= 15s;
+    if (!following && !returning)
+        return;
+
+    t120_motor_status status{};
+    if (motion_motor_status(&status) != 0 || status.state != 0 ||
+        access(MOTOR_ACTIVE_PATH, F_OK) == 0)
+        return;
+    const std::array<int, 2> current{status.pan, status.tilt};
+    if (pose && current != pose->last_target) {
+        // Respect a changed view, for example after a manual move.
+        pose.reset();
+        if (returning)
+            return;
+    }
+    if (returning && pose->start == current) {
+        pose.reset();
+        return;
+    }
+    const auto target = returning ? std::optional{pose->start} :
+        framing::motor_target(decision, calibration, status);
+    if (!target || *target == current || view_changed())
+        return;
+    const int result = motion_motor_move(&status, (*target)[0], (*target)[1], calibration.move_speed);
+    if (result < 0)
+        actuate = false;
+    if (result != 1)
+        return;
+    if (returning) {
+        pose.reset();
+        tracker.view_changed();
+    } else {
+        if (!pose)
+            pose = TrackingPose{current, *target, std::nullopt};
+        else
+            pose->last_target = *target;
+        tracker.accept_move(decision);
+    }
+}
+
 void detect_fs2(venus::BaseNet& network, venus::Tensor& input, uint8_t* dma_frame,
                 const std::vector<Head>& model_heads,
-                int seconds, std::chrono::milliseconds period, bool overlay)
+                int seconds, std::chrono::milliseconds period, bool overlay,
+                framing::Tracker* tracker,
+                const std::optional<framing::MotorCalibration>& calibration, bool actuate)
 {
     constexpr std::array<float, 2> main_scale{
         static_cast<float>(source_width) / fs2::width,
@@ -193,15 +273,50 @@ void detect_fs2(venus::BaseNet& network, venus::Tensor& input, uint8_t* dma_fram
     };
     constexpr std::array<Crop, 2> tiles{{{0, 0, fs2::edge}, {fs2::width - fs2::edge, 0, fs2::edge}}};
     const CapturePath file;
+    MotorWatch motor(calibration ? calibration->settle_ms : 0);
+    unsigned previous_generation = motor.gate.generation;
+    std::optional<std::array<int, 2>> motor_position;
+    std::optional<TrackingPose> pose;
     const auto deadline = seconds ? Clock::now() + std::chrono::seconds(seconds) :
         Clock::time_point::max();
     while (!interrupted && Clock::now() < deadline) {
         const auto frame_start = Clock::now();
+        const bool paused_at_start = motor.suppressed(microseconds(frame_start));
+        const bool camera_moved = previous_generation != motor.gate.generation;
+        if (!paused_at_start && tracker && calibration && (camera_moved || !motor_position)) {
+            t120_motor_status status{};
+            const auto before = motor_position;
+            motor_position.reset();
+            if (motion_motor_status(&status) == 0 && status.state == 0 &&
+                status.pan >= 0 && status.tilt >= 0 &&
+                static_cast<unsigned>(status.pan) <= status.pan_max &&
+                static_cast<unsigned>(status.tilt) <= status.tilt_max)
+                motor_position = std::array<int, 2>{status.pan, status.tilt};
+            if (camera_moved && before && motor_position) {
+                const framing::Point shift{
+                    ((*motor_position)[0] - (*before)[0]) * calibration->pixels_per_step[0],
+                    ((*motor_position)[1] - (*before)[1]) * calibration->pixels_per_step[1],
+                };
+                tracker->compensate_view_shift(shift);
+            } else if (camera_moved) {
+                tracker->view_changed();
+            }
+        }
+        if (!paused_at_start)
+            previous_generation = motor.gate.generation;
+        const auto view_changed = [&] {
+            return motor.suppressed(microseconds()) || previous_generation != motor.gate.generation;
+        };
         if (!capture_fs2(file, dma_frame)) {
             // Keep the model and raw queue open when one frame fails.
+            if (pose)
+                pose->quiet_since.reset();
             std::this_thread::sleep_until(std::min(deadline, frame_start + period));
             continue;
         }
+        const auto capture_time = Clock::now();
+        const auto captured = microseconds(capture_time);
+        motor.suppressed(captured);
         if (__aie_flushcache_dir(dma_frame, fs2::input_bytes, fs2::dma_to_device) != 0)
             throw std::runtime_error("could not flush the FS2 DMA frame");
         std::array<std::vector<yolov6::Detection>, 2> candidates;
@@ -223,9 +338,31 @@ void detect_fs2(venus::BaseNet& network, venus::Tensor& input, uint8_t* dma_fram
                 throw std::runtime_error("could not convert the FS2 tile with AIP");
             infer(network, model_heads, tile, candidates[i]);
         }
-        auto detections = yolov6::merge_horizontal_tiles(candidates, tiles);
-        if (overlay)
+        // Moving frames are useful for the overlay, but would mix camera motion
+        // into the subject velocity and could trigger another steering command.
+        const bool steering_paused = view_changed() || paused_at_start;
+        const auto detections = yolov6::merge_horizontal_tiles(candidates, tiles);
+        if (tracker) {
+            std::vector<framing::Observation> observations;
+            observations.reserve(detections.size());
+            for (const auto& box : detections) {
+                const auto xyxy = scale_box(box.xyxy, main_scale);
+                observations.push_back({xyxy, 1 / (1 + std::exp(-box.logit)), box.category,
+                                        box.horizontal_tile_clip});
+            }
+            if (steering_paused) {
+                if (pose)
+                    pose->quiet_since.reset();
+                tracker->remember_clipped_person(captured, observations);
+            } else {
+                const auto decision = tracker->update(captured, std::move(observations));
+                steer(*tracker, decision, *calibration, actuate, pose, capture_time, view_changed);
+            }
+        }
+        if (overlay) {
             publish_overlay(detections, main_scale);
+            motor.suppressed(microseconds());
+        }
         std::this_thread::sleep_until(std::min(deadline, frame_start + period));
     }
 }
@@ -242,6 +379,14 @@ void detect(const char* model, int seconds)
             throw std::runtime_error("RAPTOR_CAPTURE_PERIOD_MS must be between 100 and 1000");
         capture_period = std::chrono::milliseconds(period);
     }
+    const char* calibration_path = std::getenv("RAPTOR_MOTOR_CALIBRATION");
+    std::optional<framing::MotorCalibration> calibration;
+    if (calibration_path)
+        calibration = framing::read_motor_calibration(calibration_path);
+    const char* actuation = std::getenv("RAPTOR_ACTUATE_FRAMING");
+    bool actuate = actuation && std::strcmp(actuation, "1") == 0;
+    if (actuate && !calibration)
+        throw std::runtime_error("motor actuation requires a calibration file");
     std::unique_ptr<void, decltype(&venus::nmem_free)> dma_frame(
         venus::nmem_memalign(64, fs2::input_bytes), venus::nmem_free);
     if (!dma_frame)
@@ -259,8 +404,18 @@ void detect(const char* model, int seconds)
     if (!input->mudata<uint8_t>())
         throw std::runtime_error("could not map the detector input");
     const auto model_heads = heads(network->get_output_names());
+    std::optional<framing::Tracker> tracker;
+    if (actuate) {
+        framing::Settings settings;
+        settings.lookahead_seconds =
+            calibration->lookahead_seconds + std::chrono::duration<float>(capture_period).count();
+        settings.max_velocity_gap_us = std::max(settings.max_velocity_gap_us,
+            std::chrono::duration_cast<std::chrono::microseconds>(capture_period * 2).count());
+        tracker.emplace(source_width, source_height, settings);
+    }
     detect_fs2(*network, *input, static_cast<uint8_t*>(dma_frame.get()), model_heads,
-               seconds, capture_period, overlay);
+               seconds, capture_period, overlay,
+               tracker ? &*tracker : nullptr, calibration, actuate);
 }
 
 }

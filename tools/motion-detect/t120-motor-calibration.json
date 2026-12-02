@@ -1,0 +1,9 @@
+{
+  "planner": {
+    "pixels_per_step": [3.2, -6.7],
+    "max_step_change": [null, 45],
+    "settle_ms": 75,
+    "lookahead_ms": 650
+  },
+  "move_speed": 250
+}
