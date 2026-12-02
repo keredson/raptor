@@ -19,6 +19,7 @@
 #include "venus.h"
 
 extern "C" int motion_rvd_request(const char* request, char** response);
+extern "C" int motion_overlay_submit(const char* json);
 
 namespace {
 
@@ -31,6 +32,8 @@ struct CloseFile {
     void operator()(FILE* stream) const { std::fclose(stream); }
 };
 
+constexpr int source_width = 3840;
+constexpr int source_height = 2160;
 volatile sig_atomic_t interrupted = 0;
 
 void stop(int)
@@ -145,10 +148,49 @@ void infer(venus::BaseNet& network, const std::vector<Head>& model_heads, Crop c
     }
 }
 
+std::array<float, 4> scale_box(std::array<float, 4> xyxy, std::array<float, 2> scale)
+{
+    for (size_t i = 0; i < xyxy.size(); ++i)
+        xyxy[i] *= scale[i % 2];
+    return xyxy;
+}
+
+void add_box(cJSON* detections, const yolov6::Detection& box, std::array<float, 2> scale)
+{
+    const auto xyxy = scale_box(box.xyxy, scale);
+    cJSON* entry = cJSON_CreateObject();
+    cJSON_AddStringToObject(entry, "label", yolov6::labels[box.category]);
+    cJSON_AddNumberToObject(entry, "score", 1 / (1 + std::exp(-box.logit)));
+    cJSON_AddItemToObject(entry, "xyxy", cJSON_CreateFloatArray(xyxy.data(), 4));
+    cJSON_AddItemToArray(detections, entry);
+}
+
+void publish_overlay(const std::vector<yolov6::Detection>& boxes, std::array<float, 2> scale)
+{
+    auto message = object();
+    cJSON* visible = cJSON_AddArrayToObject(message.get(), "boxes");
+    int count = 0;
+    for (const auto& box : boxes) {
+        // A logit of zero is 50% confidence.
+        if (box.logit >= 0) {
+            add_box(visible, box, scale);
+            if (++count == 3)
+                break;
+        }
+    }
+    char packet[1024];
+    if (cJSON_PrintPreallocated(message.get(), packet, sizeof(packet), false))
+        motion_overlay_submit(packet);
+}
+
 void detect_fs2(venus::BaseNet& network, venus::Tensor& input, uint8_t* dma_frame,
                 const std::vector<Head>& model_heads,
-                int seconds, std::chrono::milliseconds period)
+                int seconds, std::chrono::milliseconds period, bool overlay)
 {
+    constexpr std::array<float, 2> main_scale{
+        static_cast<float>(source_width) / fs2::width,
+        static_cast<float>(source_height) / fs2::height,
+    };
     constexpr std::array<Crop, 2> tiles{{{0, 0, fs2::edge}, {fs2::width - fs2::edge, 0, fs2::edge}}};
     const CapturePath file;
     const auto deadline = seconds ? Clock::now() + std::chrono::seconds(seconds) :
@@ -181,7 +223,9 @@ void detect_fs2(venus::BaseNet& network, venus::Tensor& input, uint8_t* dma_fram
                 throw std::runtime_error("could not convert the FS2 tile with AIP");
             infer(network, model_heads, tile, candidates[i]);
         }
-        (void)yolov6::merge_horizontal_tiles(candidates, tiles);
+        auto detections = yolov6::merge_horizontal_tiles(candidates, tiles);
+        if (overlay)
+            publish_overlay(detections, main_scale);
         std::this_thread::sleep_until(std::min(deadline, frame_start + period));
     }
 }
@@ -189,6 +233,8 @@ void detect_fs2(venus::BaseNet& network, venus::Tensor& input, uint8_t* dma_fram
 void detect(const char* model, int seconds)
 {
     auto capture_period = 200ms;
+    const char* overlay_mode = std::getenv("RAPTOR_DETECTION_OSD");
+    const bool overlay = overlay_mode && std::strcmp(overlay_mode, "1") == 0;
     if (const char* value = std::getenv("RAPTOR_CAPTURE_PERIOD_MS")) {
         char* end = nullptr;
         long period = std::strtol(value, &end, 10);
@@ -214,7 +260,7 @@ void detect(const char* model, int seconds)
         throw std::runtime_error("could not map the detector input");
     const auto model_heads = heads(network->get_output_names());
     detect_fs2(*network, *input, static_cast<uint8_t*>(dma_frame.get()), model_heads,
-               seconds, capture_period);
+               seconds, capture_period, overlay);
 }
 
 }

@@ -33,6 +33,7 @@
 #include <dirent.h>
 
 #include "rvd.h"
+#include "rvd_detection_osd.h"
 
 #define STREAM_ISP_OSD(st, s)                                                                      \
 	((st)->use_isp_osd && (st)->streams[s].fs_chn % RVD_FS_PER_SENSOR == 0)
@@ -915,10 +916,19 @@ void *rvd_osd_thread(void *arg)
 	pthread_mutex_unlock(&st->osd_lock);
 	RSS_INFO("osd regions shown");
 
+#ifdef RVD_T41_DETECTION_OSD
+	struct rvd_detection_osd *detections = rvd_detection_osd_open(st);
+#endif
 	while (rss_running(st->running)) {
 		rvd_osd_check(st);
+#ifdef RVD_T41_DETECTION_OSD
+		rvd_detection_osd_poll(detections, st);
+#endif
 		usleep(100000);
 	}
+#ifdef RVD_T41_DETECTION_OSD
+	rvd_detection_osd_close(detections, st);
+#endif
 
 	RSS_INFO("osd update thread exiting");
 	return NULL;

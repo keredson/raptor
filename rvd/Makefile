@@ -1,4 +1,8 @@
 SRCS := rvd_main.c rvd_pipeline.c rvd_frame_loop.c rvd_ctrl.c rvd_osd.c rvd_osd_pos.c rvd_osd_pool.c rvd_ivs.c rvd_ring_size.c rvd_frame_result.c rvd_ivs_raw.c
+ifneq ($(T41_ISP_HEADERS),)
+SRCS += rvd_detection_osd.c
+override CFLAGS += -DRVD_T41_DETECTION_OSD -isystem $(T41_ISP_HEADERS)
+endif
 OBJS := $(SRCS:.c=.o)
 BIN  := rvd
 

@@ -32,3 +32,10 @@ The target sysroot must provide the Raptor IPC and common libraries.
 LD_LIBRARY_PATH="$CAMERA_RUNTIME" LD_PRELOAD="$CAMERA_RUNTIME/libpthread.so.0" \
     ./motion-detect model.bin 10
 ```
+
+## 4K overlay
+
+Set `[motion] fs2_tracking = boxes` and enable ISP OSD in RVD. Set
+`RAPTOR_DETECTION_OSD=1` when launching the worker. RVD shows up to three
+detections of at least 50% confidence on the main stream. Labels fit inside
+the upper-left corner and the boxes expire when updates stop.
