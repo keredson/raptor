@@ -20,8 +20,6 @@ struct Settings {
     float lookahead_seconds = 0.45f;
     float edge_trigger = 0.20f;
     float edge_target = 0.30f;
-    float center_tolerance = 0.10f;
-    int64_t center_delay_us = 15000000;
     int64_t max_velocity_gap_us = 350000;
     std::array<float, nanodet::labels.size()> class_weights{
         5, 2, 2, 2, 2, 2, 1, 3, 3, 3, 3, 3, 3,
@@ -53,7 +51,6 @@ public:
     void view_changed()
     {
         tracks_.clear();
-        centering_ = {};
         last_pan_direction_ = 0;
         edge_contact_ = {};
     }
@@ -71,7 +68,6 @@ public:
                 track.camera_shift[axis] += shift[axis];
             track.after_move = true;
         }
-        centering_ = {};
         return true;
     }
 
@@ -112,12 +108,10 @@ public:
         }
     }
 
-    Decision update(int64_t timestamp, nanodet::Crop crop, std::vector<Observation> observations)
+    Decision update(int64_t timestamp, std::vector<Observation> observations)
     {
         if (timestamp <= last_frame_)
             return {};
-        if (last_frame_ >= 0 && timestamp - last_frame_ > settings_.max_velocity_gap_us)
-            centering_ = {};
         last_frame_ = timestamp;
         tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [&](const Track& track) {
             return timestamp - track.seen > age_limit(track);
@@ -132,7 +126,7 @@ public:
             observations.resize(max_tracks);
         }
         remember_clipped_person(timestamp, observations);
-        associate(timestamp, crop, observations);
+        associate(timestamp, observations);
         return score_view(timestamp);
     }
 
@@ -151,7 +145,6 @@ private:
 
     struct Track {
         Observation observation;
-        std::array<bool, 2> cropped;
         std::array<AxisMotion, 2> motion;
         int64_t seen;
         unsigned id;
@@ -183,11 +176,6 @@ private:
         std::vector<Coverage> subjects;
         std::vector<Coverage> insets;
         std::vector<PersonTop> person_tops;
-    };
-
-    struct Centering {
-        int direction = 0;
-        int64_t since = 0;
     };
 
     struct EdgeContact {
@@ -242,23 +230,8 @@ private:
         return track.sightings >= 2 && track.evidence >= settings_.confirmation_evidence;
     }
 
-    std::array<bool, 2> crop_clipped(const Observation& obs, nanodet::Crop crop) const
+    void observe(Track& track, const Observation& obs, int64_t timestamp) const
     {
-        std::array<bool, 2> clipped{};
-        if (crop.edge <= 0)
-            return clipped;
-        const std::array<int, 2> start{crop.x, crop.y};
-        for (size_t axis = 0; axis < 2; ++axis) {
-            const int end = start[axis] + crop.edge;
-            clipped[axis] = clipped[axis] || (start[axis] > 0 && obs.box[axis] <= start[axis] + 2) ||
-                            (end < frame_[axis] && obs.box[axis + 2] >= end - 2);
-        }
-        return clipped;
-    }
-
-    void observe(Track& track, const Observation& obs, nanodet::Crop crop, int64_t timestamp) const
-    {
-        const auto clipped = crop_clipped(obs, crop);
         const auto elapsed = timestamp - track.seen;
         const float seconds = elapsed / 1000000.0f;
         for (size_t axis = 0; axis < 2; ++axis) {
@@ -268,7 +241,7 @@ private:
                 motion = {};
                 continue;
             }
-            if (edges == 3 || clipped[axis] || track.cropped[axis]) {
+            if (edges == 3) {
                 if (timestamp - motion.sampled > post_move_max_age_us)
                     motion = {};
                 continue;
@@ -303,7 +276,6 @@ private:
             }
         }
         track.observation = obs;
-        track.cropped = clipped;
         track.seen = timestamp;
         track.camera_shift = {};
         track.after_move = false;
@@ -343,7 +315,7 @@ private:
         return distance + 0.5f * (1 - obs.score) + (confirmed(track) ? 0.0f : 0.5f);
     }
 
-    void associate(int64_t timestamp, nanodet::Crop crop, const std::vector<Observation>& observations)
+    void associate(int64_t timestamp, const std::vector<Observation>& observations)
     {
         std::vector<Match> matches;
         for (size_t track = 0; track < tracks_.size(); ++track) {
@@ -360,7 +332,7 @@ private:
         for (const auto& match : matches) {
             if (matched_tracks[match.track] || matched_observations[match.observation])
                 continue;
-            observe(tracks_[match.track], observations[match.observation], crop, timestamp);
+            observe(tracks_[match.track], observations[match.observation], timestamp);
             matched_tracks[match.track] = matched_observations[match.observation] = true;
         }
         tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [&](const Track& track) {
@@ -369,7 +341,7 @@ private:
         for (size_t i = 0; i < observations.size() && tracks_.size() < max_tracks; ++i) {
             if (!matched_observations[i]) {
                 const auto& obs = observations[i];
-                tracks_.push_back({obs, crop_clipped(obs, crop), {}, timestamp, next_id_++,
+                tracks_.push_back({obs, {}, timestamp, next_id_++,
                                    obs.score, obs.score - settings_.candidate_score_floor});
             }
         }
@@ -391,27 +363,6 @@ private:
         return score;
     }
 
-    Point center_shift(int64_t timestamp, Point center, bool fresh)
-    {
-        Point shift{};
-        if (settings_.center_delay_us <= 0)
-            return shift;
-        for (size_t axis = 0; axis < 2; ++axis) {
-            auto& state = centering_[axis];
-            const float offset = center[axis] - frame_[axis] * 0.5f;
-            if (!fresh || std::abs(offset) <= frame_[axis] * settings_.center_tolerance) {
-                state = {};
-                continue;
-            }
-            const int direction = offset < 0 ? -1 : 1;
-            if (state.direction != direction)
-                state = {direction, timestamp};
-            if (timestamp - state.since >= settings_.center_delay_us)
-                shift[axis] = offset;
-        }
-        return shift;
-    }
-
     std::array<float, 2> person_top_scores(const Scene& scene, float y) const
     {
         std::array<float, 2> scores{};
@@ -425,7 +376,7 @@ private:
         return scores;
     }
 
-    Point best_shift(const Scene& scene, Point low, Point high, Point preferred) const
+    Point best_shift(const Scene& scene, Point low, Point high) const
     {
         std::array<std::vector<float>, 2> options;
         for (size_t axis = 0; axis < 2; ++axis) {
@@ -465,7 +416,7 @@ private:
                 const std::array<float, 5> score{
                     top[0], top[1], coverage_score(scene.subjects, shift),
                     coverage_score(scene.insets, shift),
-                    -(std::abs(x - preferred[0]) / frame_[0] + std::abs(y - preferred[1]) / frame_[1]),
+                    -(std::abs(x) / frame_[0] + std::abs(y) / frame_[1]),
                 };
                 constexpr float epsilon = 0.00001f;
                 for (size_t i = 0; i < score.size(); ++i) {
@@ -511,14 +462,11 @@ private:
         Decision result;
         Scene scene;
         Point edge_low{}, edge_high{};
-        Point group_center{};
         const float recovery_distance = frame_[0] * 0.20f;
         Point recovery_room{recovery_distance, recovery_distance};
-        float group_weight = 0;
         float recovery_weight = 0;
         int recovery = 0;
         unsigned recovery_track = 0;
-        bool fresh_group = true;
         bool head_near_top = false;
         const auto protect_visible = [&](const std::array<float, 4>& bounds) {
             recovery_room[0] = std::min(recovery_room[0], frame_[0] - bounds[2]);
@@ -541,15 +489,12 @@ private:
                 if (clearance >= frame_[0] * settings_.edge_trigger)
                     edge_contact_ = {};
             }
-            fresh_group = fresh_group && age == 0;
             const float weight = settings_.class_weights[track.observation.category] *
                                  (track.confidence - settings_.candidate_score_floor) *
                                  (1.0f - 0.5f * age / age_limit(track));
-            group_weight += weight;
             for (size_t axis = 0; axis < 2; ++axis) {
                 bounds[axis] -= track.camera_shift[axis];
                 bounds[axis + 2] -= track.camera_shift[axis];
-                group_center[axis] += (bounds[axis] + bounds[axis + 2]) * 0.5f * weight;
             }
             bool at_risk = false;
             for (size_t axis = 0; axis < 2 && age == 0; ++axis) {
@@ -593,12 +538,8 @@ private:
             scene.insets.push_back({bounds, weight});
         }
         result.active_tracks = scene.subjects.size();
-        if (group_weight > 0)
-            for (float& coordinate : group_center)
-                coordinate /= group_weight;
-        const Point center = center_shift(timestamp, group_center, fresh_group && group_weight > 0);
         if (!result.at_risk.empty())
-            result.camera_shift_px = best_shift(scene, edge_low, edge_high, {});
+            result.camera_shift_px = best_shift(scene, edge_low, edge_high);
         if (edge_contact_.track && edge_contact_.seen >= 0 && timestamp - edge_contact_.seen <= 500000) {
             recovery = last_pan_direction_;
             recovery_track = edge_contact_.track;
@@ -613,21 +554,12 @@ private:
             }
         }
         result.prefer_pan = !head_near_top && result.camera_shift_px[0] != 0;
-        if (result.camera_shift_px == Point{} && center != Point{}) {
-            Point low{}, high{};
-            for (size_t axis = 0; axis < 2; ++axis) {
-                low[axis] = std::min(0.0f, center[axis]);
-                high[axis] = std::max(0.0f, center[axis]);
-            }
-            result.camera_shift_px = best_shift(scene, low, high, center);
-        }
         return result;
     }
 
     Point frame_;
     Settings settings_;
     std::vector<Track> tracks_;
-    std::array<Centering, 2> centering_{};
     EdgeContact edge_contact_{};
     int last_pan_direction_ = 0;
     int64_t last_frame_ = -1;

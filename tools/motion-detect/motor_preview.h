@@ -1,7 +1,9 @@
 #ifndef T120_MOTOR_PREVIEW_H
 #define T120_MOTOR_PREVIEW_H
 
-#include "framing_json.h"
+#include <cJSON.h>
+
+#include "framing_tracker.h"
 #include "motor_status.h"
 
 #include <cstdio>
@@ -71,25 +73,17 @@ inline MotorCalibration read_motor_calibration(const char* path)
     return calibration;
 }
 
-inline std::optional<std::array<int, 2>> append_motor_target(cJSON* row, const Decision& decision,
-    const MotorCalibration& calibration, const t120_motor_status* motor)
+inline std::optional<std::array<int, 2>> motor_target(const Decision& decision,
+    const MotorCalibration& calibration, const t120_motor_status& motor)
 {
-    if (!decision.camera_shift_px[0] && !decision.camera_shift_px[1])
+    if (motor.state != 0 || motor.pan < 0 || motor.tilt < 0 ||
+        !motor.pan_max || !motor.tilt_max ||
+        motor.pan_max > INT32_MAX || motor.tilt_max > INT32_MAX ||
+        static_cast<uint32_t>(motor.pan) > motor.pan_max ||
+        static_cast<uint32_t>(motor.tilt) > motor.tilt_max)
         return std::nullopt;
-    if (!motor || motor->pan < 0 || motor->tilt < 0 ||
-        !motor->pan_max || !motor->tilt_max ||
-        motor->pan_max > INT32_MAX || motor->tilt_max > INT32_MAX ||
-        static_cast<uint32_t>(motor->pan) > motor->pan_max ||
-        static_cast<uint32_t>(motor->tilt) > motor->tilt_max) {
-        cJSON_AddStringToObject(row, "motor_plan", "unavailable");
-        return std::nullopt;
-    }
-    if (motor->state != 0) {
-        cJSON_AddStringToObject(row, "motor_plan", "busy");
-        return std::nullopt;
-    }
-    const std::array<int64_t, 2> current{motor->pan, motor->tilt};
-    const std::array<int64_t, 2> limits{motor->pan_max, motor->tilt_max};
+    const std::array<int64_t, 2> current{motor.pan, motor.tilt};
+    const std::array<int64_t, 2> limits{motor.pan_max, motor.tilt_max};
     std::array<int, 2> targets{};
     for (size_t axis = 0; axis < 2; ++axis) {
         int64_t low = -current[axis], high = limits[axis] - current[axis];
@@ -101,13 +95,8 @@ inline std::optional<std::array<int, 2>> append_motor_target(cJSON* row, const D
         targets[axis] = current[axis] + std::lround(std::clamp(steps, static_cast<double>(low),
                                                                   static_cast<double>(high)));
     }
-    if (decision.prefer_pan && targets[0] != current[0] && targets[1] != current[1]) {
+    if (decision.prefer_pan && targets[0] != current[0])
         targets[1] = current[1];
-        cJSON_AddBoolToObject(row, "tilt_deferred_for_pan", true);
-    }
-    const int start[] = {motor->pan, motor->tilt};
-    cJSON_AddItemToObject(row, "motor_position_steps", cJSON_CreateIntArray(start, 2));
-    cJSON_AddItemToObject(row, "motor_target_steps", cJSON_CreateIntArray(targets.data(), 2));
     return targets;
 }
 
