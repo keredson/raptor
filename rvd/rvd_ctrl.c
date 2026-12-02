@@ -2687,6 +2687,11 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
 
+		cJSON_AddBoolToObject(r, "fs2_tracking_supported", st->detection_fs_supported);
+		cJSON_AddBoolToObject(r, "fs2_tracking_active", st->detection_fs_running);
+#ifdef RVD_T41_DETECTION_OSD
+		cJSON_AddBoolToObject(r, "fs2_tracking_boxes", st->use_isp_osd && st->osd_enabled);
+#endif
 		cJSON *arr = cJSON_AddArrayToObject(r, "streams");
 		for (int i = 0; i < st->stream_count; i++) {
 			uint32_t avg_br = 0;
