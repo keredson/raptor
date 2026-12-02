@@ -112,6 +112,9 @@ struct rvd_state {
 	/* Streams */
 	rvd_stream_t streams[RVD_MAX_STREAMS];
 	int stream_count;
+	bool detection_fs_supported;
+	bool detection_fs_created;
+	bool detection_fs_running;
 
 	/* Extra streams ([streamN], N >= 2), in config order. Each costs rmem
 	 * (framesource buffers + encoder), so they are built after every base
@@ -240,6 +243,8 @@ static inline void rvd_jpeg_ring_name(const rvd_state_t *st, int j, char *buf, s
 	rvd_ring_name(st->jpeg_sensor[j], base, buf, len);
 }
 void rvd_pipeline_deinit(rvd_state_t *st);
+void rvd_detection_fs_start(rvd_state_t *st);
+void rvd_detection_fs_stop(rvd_state_t *st);
 
 /* Per-stream lifecycle (hot restart) */
 int rvd_stream_init(rvd_state_t *st, int idx);

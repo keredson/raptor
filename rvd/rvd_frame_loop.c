@@ -513,6 +513,7 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 {
 	st->running = running;
 
+	rvd_detection_fs_start(st);
 	/* Start per-channel encoder threads */
 	for (int i = 0; i < st->stream_count; i++)
 		rvd_stream_start(st, i);
@@ -632,6 +633,7 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 	}
 
 	/* Stop all encoder threads + disable FS + stop enc */
+	rvd_detection_fs_stop(st);
 	for (int i = 0; i < st->stream_count; i++)
 		rvd_stream_stop(st, i);
 

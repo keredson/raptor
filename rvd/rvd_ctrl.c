@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 
 #include "rvd.h"
+#include "rvd_detection_fs.h"
 
 /* White balance mode name lookup */
 static const struct {
@@ -2214,29 +2215,37 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 
 		if (want_raw) {
 			/* raw = NV12 from the framesource. SnapFrame is unreliable on
-			 * a live encoder-bound channel (blocks or ENOTTY, SDK-
-			 * dependent); use the vendor-proven transient-depth pattern:
-			 * SetFrameDepth(1) -> GetFrame -> write -> release -> depth 0.
-			 * channel = video stream index. */
-			if (jpeg_ch < 0 || jpeg_ch >= st->stream_count)
-				return rss_ctrl_resp_error(resp, resp_size, "bad video channel");
-			int fs_chn = st->streams[jpeg_ch].fs_chn;
-			if (rvd_ivs_owns_fs(st, fs_chn))
-				return rvd_ctrl_save_raw_ivs(st, jpeg_ch, file, resp, resp_size);
-			int ret = RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 1);
-			if (ret == RSS_ERR_NOTSUP)
-				return rss_ctrl_resp_error(resp, resp_size,
-							   "raw snap not supported on this SoC");
-			if (ret != 0)
-				return rss_ctrl_resp_error(resp, resp_size,
-							   "frame depth alloc failed (rmem?)");
+			 * a live encoder-bound channel. FS2 keeps its own frame queue
+			 * enabled. A snapshot of a regular video stream uses the
+			 * JZDL thread that owns it or opens a temporary queue. */
+			int fs_chn;
+			bool detection = rss_json_get_int(cmd_json, "framesource", &fs_chn) == 0;
+			if (detection) {
+				if (fs_chn != RVD_DETECTION_FS_CHANNEL || !st->detection_fs_running)
+					return rss_ctrl_resp_error(resp, resp_size,
+								   "detection framesource unavailable");
+			} else {
+				if (jpeg_ch < 0 || jpeg_ch >= st->stream_count)
+					return rss_ctrl_resp_error(resp, resp_size, "bad video channel");
+				fs_chn = st->streams[jpeg_ch].fs_chn;
+				if (rvd_ivs_owns_fs(st, fs_chn))
+					return rvd_ctrl_save_raw_ivs(st, jpeg_ch, file, resp, resp_size);
+				int rc = RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 1);
+				if (rc == RSS_ERR_NOTSUP)
+					return rss_ctrl_resp_error(resp, resp_size,
+								   "raw snap not supported on this SoC");
+				if (rc != RSS_OK)
+					return rss_ctrl_resp_error(resp, resp_size, "frame depth alloc failed (rmem?)");
+			}
 
 			rss_frame_info_t info = {0};
 			void *frame = NULL;
-			ret = RSS_HAL_CALL(st->ops, fs_get_frame, st->hal_ctx, fs_chn, &frame,
-					   &info);
+			int ret = RSS_HAL_CALL(st->ops, fs_get_frame, st->hal_ctx, fs_chn, &frame, &info);
 			if (ret != 0 || !frame || !info.virt_addr || info.size == 0) {
-				RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
+				if (ret == RSS_OK && frame)
+					RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, fs_chn, frame);
+				if (!detection)
+					RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
 				return rss_ctrl_resp_error(resp, resp_size,
 							   "raw frame grab failed");
 			}
@@ -2244,7 +2253,8 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			int rc = rvd_ctrl_save_raw_reply(file, info.virt_addr, info.size,
 							 info.width, info.height, resp, resp_size);
 			RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, fs_chn, frame);
-			RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
+			if (!detection)
+				RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
 			return rc;
 		}
 
@@ -2676,6 +2686,7 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 	if (strcmp(cmd, "status") == 0) {
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
+
 		cJSON *arr = cJSON_AddArrayToObject(r, "streams");
 		for (int i = 0; i < st->stream_count; i++) {
 			uint32_t avg_br = 0;
